@@ -1,0 +1,52 @@
+name: Build-Camera-Module
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout camera source (cam branch)
+        uses: actions/checkout@v4
+        with:
+          repository: Justadeayo/Xiaomi_Camera
+          ref: cam
+          path: cam
+
+      - name: Build module zip
+        run: |
+          set -e
+          mkdir -p module
+
+          # Fail early if the expected files are missing
+          git -C cam cat-file -e HEAD:system/priv-app/MiuiCamera/MiuiCamera.apk
+          git -C cam cat-file -e HEAD:system/priv-app/MiuiExtraPhoto/MiuiExtraPhoto.apk
+
+          # Export the full folders: APKs, native libraries, permission XMLs
+          git -C cam archive HEAD \
+            system/priv-app/MiuiCamera \
+            system/priv-app/MiuiExtraPhoto \
+            system/etc/permissions/privapp-permissions-miuicamera.xml \
+            system/etc/permissions/privapp-permissions-miuiextraphoto.xml \
+          | tar -x -C module
+
+          # Replace the whole camera folder, not just the APK
+          touch module/system/priv-app/MiuiCamera/.replace
+
+          COMMIT=$(git -C cam rev-parse --short HEAD)
+          printf 'id=camera-old\nname=MIUI camera (cam branch %s)\nversion=cam-%s\nversionCode=1\nauthor=Justus\ndescription=MIUI camera from the cam branch with MiuiExtraPhoto and native libraries\n' "$COMMIT" "$COMMIT" > module/module.prop
+
+          cd module && zip -qr ../camera-old.zip . && cd ..
+
+          # Sanity check: native libraries must be in the zip
+          LIBS=$(unzip -l camera-old.zip | grep -c "lib/arm64/")
+          echo "native libraries: $LIBS"
+          [ "$LIBS" -gt 0 ] || { echo "No native libraries packed"; exit 1; }
+          ls -l camera-old.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-old-module
+          path: camera-old.zip
