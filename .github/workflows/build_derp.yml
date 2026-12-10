@@ -251,10 +251,11 @@ jobs:
 
           # Re-initialize repo state so envsetup and build can run
           repo init -u "${REPO_MANIFEST_URL}" -b "${REPO_MANIFEST_BRANCH}" --git-lfs --depth=1
+          git clone --depth=1 -b "${{ inputs.MANIFEST_LOCAL_BRANCH }}" "${MANIFEST_LOCAL_REPO}" .repo/local_manifests
           repo sync -c --force-sync --force-remove-dirty --no-tags --no-clone-bundle --prune -j$(nproc)
 
           source build/envsetup.sh
-          lunch "lineage_${DEVICE}-${BUILD_TYPE}"
+          lunch "lineage_${DEVICE}-cp2a-${BUILD_TYPE}"
 
           export R8_MAX_HEAP_SIZE=4096M
           START_TIME="$(date +%s)"
