@@ -38,7 +38,7 @@ jobs:
   # ============================================================================
   stage-1:
     name: Stage 1 - Workspace Sync & Build
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 340
 
     steps:
@@ -182,7 +182,7 @@ jobs:
   stage-2:
     name: Stage 2 - Resume Build & Upload
     needs: stage-1
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 340
 
     steps:
