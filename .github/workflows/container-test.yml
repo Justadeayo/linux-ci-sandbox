@@ -8,7 +8,7 @@ on:
 jobs:
   docker-test:
     name: Build & Test Container
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
 
     steps:
