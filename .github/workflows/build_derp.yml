@@ -15,39 +15,117 @@ on:
         description: 'Local manifest branch'
         required: true
         default: 'main'
+      SCRIPT_URL:
+        description: 'Raw URL of the build script'
+        required: true
+        default: 'https://raw.githubusercontent.com/Justadeayo/Build_Script/refs/heads/main/build.sh'
 
 env:
   ROM_NAME: "DerpFest"
   DEVICE: "violet"
-  BUILD_TYPE: "user"
-  REPO_MANIFEST_URL: "https://github.com/DerpFest-AOSP/android_manifest"
-  REPO_MANIFEST_BRANCH: "17"
-  MANIFEST_LOCAL_REPO: "https://github.com/Justadeayo/Manifest.git"
-  ASSET_URL: "https://gist.githubusercontent.com/Justadeayo/d6543288b98712e5944bb6dec36d2091/raw/4c08760bc151daccc24db8f6a576c43d02a1fa36/keys.json"
-  JSON_KEY: "violet"
-  PRIV_DIR: "vendor/lineage-priv/keys"
-  KEY_FP_EXPECTED: "6B:E0:C5:88:6C:C1:FD:B7:52:48:8A:4F:4A:B6:C3:C1:AA:A7:23:27:20:65:9A:2F:38:59:9B:2D:B4:5C:89:F6"
   SF_USER: "justus-26"
   SF_PROJECT: "derp-violet"
   SF_RECOVERY_DIR: "recovery-derp"
+  SF_KEY: "/mnt/sourceforge_ed25519"
+  MIN_FREE_GB: "90"
+  JOBS: "8"
   TZ: "Africa/Lagos"
 
 jobs:
   # ============================================================================
-  # STAGE 1: SYNC, KEYS, CLANG GUARD, & 170M TIMED COMPILE
+  # LIVE STATUS FROM THE FIRST SECOND, CLEAN DISK, RUN build.sh (.repo DROPPED
+  # AFTER SYNC), VERIFY, UPLOAD
   # ============================================================================
-  stage-1:
-    name: Stage 1 - Workspace Sync & Build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 340
+  build:
+    name: Build DerpFest (violet)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
     steps:
-      - name: Free Disk Space & Setup Workspace
+      - name: Start Live Status & Clear Disk
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          set -o pipefail
+          sudo mkdir -p /mnt/rom
+          sudo chown "$USER:$USER" /mnt
+          sudo chown -R "$USER:$USER" /mnt/rom
+          : > /mnt/build.log
+          echo "--> Starting live status" >> /mnt/build.log
+
+          # Live status watcher: one Telegram message, edited every ~15 s,
+          # with a Refresh button. Reads the build log that every step appends to.
+          cat > /mnt/progress.sh <<'EOF'
+          #!/usr/bin/env bash
+          LOG="$1"
+          API="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
+          START=$(date +%s)
+          MSG_ID=""
+          SENT=""
+          OFFSET=0
+          KEYBOARD='{"inline_keyboard":[[{"text":"🔄 Refresh","callback_data":"refresh"}]]}'
+
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+          render() {
+            local stage progress elapsed state disk
+            stage=$(grep -a '^--> ' "$LOG" 2>/dev/null | tail -1 | sed -e 's/^--> //' -e 's/\.\.\.$//' | esc)
+            progress=$(grep -aoE '\[ *[0-9]+% [0-9]+/[0-9]+\]' "$LOG" 2>/dev/null | tail -1 | tr -s ' ' | esc)
+            elapsed=$(( $(date +%s) - START ))
+            disk=$(df -h /mnt | awk 'NR==2 {print $4 " free of " $2}')
+            if [ -f /mnt/build.done ]; then state=$(cat /mnt/build.state 2>/dev/null || echo finished); else state="running"; fi
+            printf '🛠 <b>DerpFest violet build</b>\n📊 <b>Status:</b> %s\n🔧 <b>Stage:</b> %s\n⚙️ <b>Progress:</b> <code>%s</code>\n💾 <b>Disk:</b> %s\n⏱ <b>Elapsed:</b> %dm %ds\n🕒 <b>Updated:</b> %s' \
+              "$state" "${stage:-starting}" "${progress:-n/a}" "$disk" $((elapsed / 60)) $((elapsed % 60)) \
+              "$(TZ=Africa/Lagos date +'%H:%M:%S WAT')"
+          }
+
+          # The first call sends the message once. Later calls only edit it, so a
+          # failed send can never turn into a new message every 15 seconds.
+          push() {
+            if [ -z "$SENT" ]; then
+              SENT=1
+              MSG_ID=$(curl -s -X POST "$API/sendMessage" \
+                -d "chat_id=${TELEGRAM_CHAT_ID}" -d "parse_mode=HTML" \
+                --data-urlencode "text=$1" --data-urlencode "reply_markup=${KEYBOARD}" \
+                | jq -r '.result.message_id // empty')
+              return 0
+            fi
+            [ -n "$MSG_ID" ] || return 0
+            curl -s -X POST "$API/editMessageText" \
+              -d "chat_id=${TELEGRAM_CHAT_ID}" -d "message_id=${MSG_ID}" -d "parse_mode=HTML" \
+              --data-urlencode "text=$1" --data-urlencode "reply_markup=${KEYBOARD}" >/dev/null
+          }
+
+          # Long-poll up to 5 s for Refresh taps; re-render straight away on a tap.
+          poll() {
+            local resp n cbid
+            resp=$(curl -s "$API/getUpdates?timeout=5&offset=${OFFSET}&allowed_updates=%5B%22callback_query%22%5D")
+            n=$(jq -r '(.result | length) // 0' <<<"$resp" 2>/dev/null || echo 0)
+            [ "${n:-0}" -gt 0 ] || return 0
+            OFFSET=$(jq -r '(.result | map(.update_id) | max) + 1' <<<"$resp")
+            jq -r '.result[] | select(.callback_query.data == "refresh") | .callback_query.id' <<<"$resp" \
+              | while read -r cbid; do
+                  curl -s -X POST "$API/answerCallbackQuery" -d "callback_query_id=${cbid}" -d "text=Refreshed" >/dev/null
+                  push "$(render)"
+                done
+          }
+
+          push "$(render)"
+          while [ ! -f /mnt/build.done ]; do
+            for _ in 1 2 3; do poll; done
+            push "$(render)"
+          done
+          push "$(render)"
+          EOF
+
+          nohup bash /mnt/progress.sh /mnt/build.log > /mnt/progress.out 2>&1 &
+
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/local/share/powershell \
+            /usr/share/swift /usr/local/.ghcup
           sudo docker system prune -af --volumes || true
           sudo apt-get clean
-          sudo mkdir -p /mnt/rom
           sudo chown -R "$USER:$USER" /mnt/rom
           sudo fallocate -l 24G /mnt/swapfile
           sudo chmod 600 /mnt/swapfile
@@ -55,8 +133,17 @@ jobs:
           sudo swapon /mnt/swapfile
           free -h
 
+          avail_gb=$(df --output=avail -BG /mnt | tail -1 | tr -dc '0-9')
+          echo "--> Free space check: ${avail_gb} GB free on /mnt" >> /mnt/build.log
+          if [ "${avail_gb}" -lt "${MIN_FREE_GB}" ]; then
+            echo "❌ Only ${avail_gb} GB free on /mnt, need ${MIN_FREE_GB} GB."
+            exit 1
+          fi
+          echo "✅ ${avail_gb} GB free on /mnt."
+
       - name: Install Dependencies & Repo Tool
         run: |
+          echo "--> Installing dependencies" >> /mnt/build.log
           sudo apt-get update -qq
           sudo apt-get install -y \
             bc bison build-essential ccache curl flex \
@@ -73,256 +160,54 @@ jobs:
           git config --global user.name "Justus"
           git config --global user.email "Justadeayo@gmail.com"
 
-      - name: Send Start Telegram Notification & Run Build Logic
-        working-directory: /mnt/rom
+      - name: Write SourceForge Key (outside the source tree)
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-          BUILD_STAGE: "1"
-        run: |
-          tg_send() {
-            local msg="$1"
-            if [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_CHAT_ID}" ]; then
-              curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-                -d "chat_id=${TELEGRAM_CHAT_ID}" \
-                -d "parse_mode=Markdown" \
-                --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
-            fi
-          }
-          get_wat_time() { TZ="Africa/Lagos" date +'%Y-%m-%d %H:%M:%S WAT'; }
-
-          tg_send "🚀 *Build Started (Stage 1)!*
-          📱 *Device:* \`${DEVICE}\`
-          📦 *ROM:* \`${ROM_NAME}\` (Android 17)
-          ⏰ *Started at:* $(get_wat_time)"
-
-          # 1. Initialize & Sync Repo
-          repo init -u "${REPO_MANIFEST_URL}" -b "${REPO_MANIFEST_BRANCH}" --git-lfs --depth=1
-          git clone --depth=1 -b "${{ inputs.MANIFEST_LOCAL_BRANCH }}" "${MANIFEST_LOCAL_REPO}" .repo/local_manifests
-          repo sync -c --force-sync --force-remove-dirty --no-tags --no-clone-bundle --prune -j$(nproc)
-
-          # 2. Release Keys Verification / Decryption
-          key_fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2; }
-          own_keys_ok() { [ -f "${PRIV_DIR}/releasekey.pk8" ] && [ "$(key_fingerprint "${PRIV_DIR}/releasekey.x509.pem")" = "${KEY_FP_EXPECTED}" ]; }
-          
-          if own_keys_ok; then
-            echo "✅ Release keys already on disk."
-          elif [ -n "${KEY_PASS}" ]; then
-            tmp="$(mktemp)"
-            if curl -fsSL "${ASSET_URL}" | jq -er --arg k "${JSON_KEY}" '.[$k] // empty' | base64 -d > "${tmp}"; then
-              mkdir -p "${PRIV_DIR}"
-              KEY_PASS="${KEY_PASS}" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY_PASS -in "${tmp}" | tar -xzC "${PRIV_DIR}" || true
-            fi
-            rm -f "${tmp}"
-          fi
-          
-          if own_keys_ok; then
-            printf 'PRODUCT_DEFAULT_DEV_CERTIFICATE := vendor/lineage-priv/keys/releasekey\n' > "${PRIV_DIR}/keys.mk"
-            tg_send "🔑 *Signing:* personal release key verified"
-          else
-            tg_send "⚠️ *Release key unavailable.* Building test-signed."
-          fi
-
-          # 3. Clang Guard & Repair Logic
-          CLANG_PRJ="prebuilts/clang/host/linux-x86"
-          CLANG_TAG="refs/tags/android-17.0.0_r1"
-          
-          clang_ok() {
-            local dir="$1"
-            "${dir}/bin/clang" --version >/dev/null 2>&1 || return 1
-            local so
-            so="$(find -L "${dir}/lib" -maxdepth 1 -name 'libclang.so*' -size +1M 2>/dev/null | head -1)"
-            [ -n "${so}" ] || return 1
-            python3 -c "import ctypes,sys; ctypes.CDLL(sys.argv[1])" "${so}" >/dev/null 2>&1 || return 1
-            ls "${dir}"/lib/clang/*/include/stdbool.h >/dev/null 2>&1 || return 1
-            return 0
-          }
-
-          ensure_clang() {
-            local prj="$1" name="$2" tag="$3" dir="${1}/${2}"
-            clang_ok "${dir}" && return 0
-            git -C "${prj}" checkout HEAD -- "${name}" 2>/dev/null || true
-            clang_ok "${dir}" && return 0
-            rm -rf "${dir}" && mkdir -p "${dir}"
-            curl -fsSL --retry 3 "https://android.googlesource.com/platform/${prj}/+archive/${tag}/${name}.tar.gz" | tar -xzC "${dir}" || true
-          }
-
-          ensure_clang "${CLANG_PRJ}" "clang-r584948" "${CLANG_TAG}"
-          ensure_clang "${CLANG_PRJ}" "clang-r596125" "${CLANG_TAG}"
-
-          # 4. Compilation Setup
-          . build/envsetup.sh
-          lunch "lineage_${DEVICE}-cp2a-${BUILD_TYPE}"
-          make installclean
-
-          export R8_MAX_HEAP_SIZE=4096M
-
-          # 5. Run Stage 1 with 220m Timeout
-          set +e
-          timeout --signal=SIGINT 220m m derp
-          RC=$?
-          echo "Stage 1 finished with RC=$RC"
-
-      - name: Pack out/ Directory
-        working-directory: /mnt/rom
-        run: |
-          tar -I "zstd -T0 -3" -cf /mnt/out-stage1.tar.zst out/
-
-      - name: Upload Stage 1 Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: derp-out-stage1-${{ github.run_id }}
-          path: /mnt/out-stage1.tar.zst
-          retention-days: 1
-
-  # ============================================================================
-  # STAGE 2: RESTORE OUT/, FINISH BUILD, & UPLOAD TO SOURCEFORGE
-  # ============================================================================
-  stage-2:
-    name: Stage 2 - Resume Build & Upload
-    needs: stage-1
-    runs-on: ubuntu-22.04
-    timeout-minutes: 340
-
-    steps:
-      - name: Free Disk Space & Setup Workspace
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          sudo docker system prune -af --volumes || true
-          sudo apt-get clean
-          sudo mkdir -p /mnt/rom
-          sudo chown -R "$USER:$USER" /mnt/rom
-          sudo fallocate -l 24G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
-
-      - name: Install Dependencies & Repo Tool
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y \
-            bc bison build-essential ccache curl flex \
-            git git-lfs gnupg gperf imagemagick jq lib32ncurses5-dev \
-            lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libsdl1.2-dev \
-            libssl-dev libxml2 libxml2-utils lzop openssl pngcrush python3 \
-            python3-pip rsync schedtool squashfs-tools unzip xsltproc yasm \
-            zip zlib1g-dev gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu zstd
-          mkdir -p ~/.bin
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
-          chmod a+rx ~/.bin/repo
-          echo "$HOME/.bin" >> $GITHUB_PATH
-          git config --global user.name "Justus"
-          git config --global user.email "Justadeayo@gmail.com"
-
-      - name: Download & Extract Stage 1 out/ Directory
-        uses: actions/download-artifact@v4
-        with:
-          name: derp-out-stage1-${{ github.run_id }}
-          path: /mnt
-
-      - name: Restore Workspace & Unpack out/
-        working-directory: /mnt/rom
-        run: |
-          tar -I "zstd -d -T0" -xf /mnt/out-stage1.tar.zst
-          rm -f /mnt/out-stage1.tar.zst
-          df -h
-
-      - name: Run Stage 2 (Finish Compile & SourceForge Upload)
-        working-directory: /mnt/rom
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+        run: |
+          echo "--> Preparing upload key" >> /mnt/build.log
+          printf '%s\n' "${SF_SSH_KEY}" > "${SF_KEY}"
+          chmod 600 "${SF_KEY}"
+
+      - name: Run build.sh (sync, drop .repo, build, upload)
+        working-directory: /mnt/rom
+        env:
           KEY_PASS: ${{ secrets.KEY_PASS }}
+          MANIFEST_LOCAL_BRANCH: ${{ inputs.MANIFEST_LOCAL_BRANCH }}
+          SCRIPT_URL: ${{ inputs.SCRIPT_URL }}
           SKIP_UPLOAD: ${{ inputs.SKIP_UPLOAD }}
         run: |
-          tg_send() {
-            local msg="$1"
-            if [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_CHAT_ID}" ]; then
-              curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-                -d "chat_id=${TELEGRAM_CHAT_ID}" \
-                -d "parse_mode=Markdown" \
-                --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
-            fi
-          }
-          get_wat_time() { TZ="Africa/Lagos" date +'%Y-%m-%d %H:%M:%S WAT'; }
+          set -o pipefail
+          echo "--> Fetching build script" >> /mnt/build.log
+          curl -fsSL "${SCRIPT_URL}" -o /mnt/build.sh
 
-          # Re-initialize repo state so envsetup and build can run
-          repo init -u "${REPO_MANIFEST_URL}" -b "${REPO_MANIFEST_BRANCH}" --git-lfs --depth=1
-          git clone --depth=1 -b "${{ inputs.MANIFEST_LOCAL_BRANCH }}" "${MANIFEST_LOCAL_REPO}" .repo/local_manifests
-          repo sync -c --force-sync --force-remove-dirty --no-tags --no-clone-bundle --prune -j$(nproc)
+          # Build the script with .repo removed right after the source sync.
+          # build.sh itself is not changed.
+          sed -e '/^run_step "Syncing Sources"/a rm -rf .repo' \
+              -e '/^run_step "Syncing Sources"/a df -h /mnt' \
+              /mnt/build.sh > /mnt/build_derp.sh
+          grep -q 'rm -rf .repo' /mnt/build_derp.sh || echo "⚠️ .repo removal line was not inserted"
 
-          source build/envsetup.sh
-          lunch "lineage_${DEVICE}-cp2a-${BUILD_TYPE}"
+          bash /mnt/build_derp.sh 2>&1 | tee -a /mnt/build.log
 
-          export R8_MAX_HEAP_SIZE=4096M
-          START_TIME="$(date +%s)"
-
-          if m derp; then
-            BUILD_OK=1
-          else
-            BUILD_OK=0
+      - name: Verify ROM Zip Was Produced
+        if: always()
+        working-directory: /mnt/rom
+        run: |
+          zip_path=$(ls -t out/target/product/${DEVICE}/DerpFest-*.zip 2>/dev/null | head -1 || true)
+          if [ -z "${zip_path}" ]; then
+            echo "failed" > /mnt/build.state
+            echo "--> Build failed: no DerpFest zip" >> /mnt/build.log
+            echo "❌ No DerpFest zip found. The build failed."
+            exit 1
           fi
+          echo "success" > /mnt/build.state
+          ls -lh "${zip_path}"
 
-          END_TIME="$(date +%s)"
-          DUR=$(( END_TIME - START_TIME ))
-          HOURS=$(( DUR / 3600 ))
-          MINS=$(( (DUR % 3600) / 60 ))
-          BUILD_TIME="${HOURS}h ${MINS}m"
-
-          # Setup SourceForge SSH Key
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "${SF_SSH_KEY}" > ~/.ssh/sourceforge_ed25519
-          chmod 600 ~/.ssh/sourceforge_ed25519
-
-          OUT_DIR="out/target/product/${DEVICE}"
-          ROM_ZIP=$(ls -t "${OUT_DIR}"/DerpFest-*.zip 2>/dev/null | head -1 || true)
-          ROM_LINK=""
-          ROM_SHA=""
-          ROM_SIZE="not built"
-          RECOVERY_LINK=""
-
-          sf_upload() {
-            local FILE="$1" SUB="${2:-}" FNAME DEST_DIR SSH DEST URL CODE i
-            FNAME=$(basename "${FILE}")
-            DEST_DIR="${SUB:+$SUB/}"
-            SSH="ssh -i ~/.ssh/sourceforge_ed25519 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30"
-            DEST="${SF_USER},${SF_PROJECT}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${DEST_DIR}"
-            for i in 1 2 3 4 5; do
-              rsync -a --partial --timeout=120 --chmod=D755,F644 -e "${SSH}" "${FILE}" "${DEST}" >&2 && break
-              sleep 30
-            done
-            echo "https://sourceforge.net/projects/${SF_PROJECT}/files/${DEST_DIR}${FNAME}/download"
-          }
-
-          if [ "${SKIP_UPLOAD:-0}" = "1" ]; then
-            UPLOAD_RESULTS="⏭️ Upload skipped (test build)"
-          elif [ "${BUILD_OK}" -ne 1 ]; then
-            UPLOAD_RESULTS="❌ Build failed."
-          elif [ -n "${ROM_ZIP}" ] && [ -f "${ROM_ZIP}" ]; then
-            ROM_SIZE=$(du -h "${ROM_ZIP}" | cut -f1)
-            ROM_SHA=$(sha256sum "${ROM_ZIP}" | cut -d' ' -f1)
-            ROM_LINK=$(sf_upload "${ROM_ZIP}" "" || true)
-
-            if [ -f "${OUT_DIR}/recovery.img" ]; then
-              REC_FILE="${OUT_DIR}/derp-recovery-$(date +%Y%m%d).img"
-              cp "${OUT_DIR}/recovery.img" "${REC_FILE}"
-              RECOVERY_LINK=$(sf_upload "${REC_FILE}" "${SF_RECOVERY_DIR}" || true)
-              rm -f "${REC_FILE}"
-            fi
-            UPLOAD_RESULTS="📤 *SourceForge (ROM):* ${ROM_LINK:-upload failed}
-            🔐 *SHA256:* \`${ROM_SHA}\`"
-          else
-            UPLOAD_RESULTS="❌ ROM zip not found."
-          fi
-
-          tg_send "🎉 *Build Finished!*
-          📱 *Device:* \`${DEVICE}\`
-          📦 *ROM:* \`${ROM_NAME}\` (Android 17)
-          📏 *Size:* \`${ROM_SIZE}\`
-          ⏰ *Finished at:* $(get_wat_time)
-
-          ${UPLOAD_RESULTS}"
+      - name: Clean Up Keys & Stop Status Watcher
+        if: always()
+        run: |
+          touch /mnt/build.done
+          sleep 20
+          pkill -f /mnt/progress.sh || true
+          rm -f "${SF_KEY}"
+          rm -rf /mnt/rom/vendor/lineage-priv/keys
